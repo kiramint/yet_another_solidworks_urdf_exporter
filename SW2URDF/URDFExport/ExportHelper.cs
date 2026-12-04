@@ -60,6 +60,8 @@ namespace SW2URDF.URDFExport
         private int mSTLUnits;
         private int mSTLQuality;
         private double mHideTransitionSpeed;
+        private string mExportOutputCoordinateSystem;
+        private HashSet<string> mExportHiddenComponentNames;
 
         private UserProgressBar progressBar;
 
@@ -191,17 +193,26 @@ namespace SW2URDF.URDFExport
             logger.Info("Modifying STL preferences");
             SetSTLExportPreferences();
 
-            //Saving part as STL mesh
-            AssemblyDoc assyDoc = (AssemblyDoc)ActiveSWModel;
-            List<string> hiddenComponents = CommonSwOperations.FindHiddenComponents(assyDoc.GetComponents(false));
-            logger.Info("Found " + hiddenComponents.Count + " hidden components " + String.Join(", ", hiddenComponents));
-            logger.Info("Hiding all components");
-            ActiveSWModel.Extension.SelectAll();
-            ActiveSWModel.HideComponent2();
+            //Saving part as STL mesh. A component's own Visible flag is what the user set.
+            // IsHidden also reports children of a hidden assembly, and those parts still belong in the link.
+            List<ComponentVisibilityRecord> visibilitySnapshot = null;
 
             bool success = false;
             try
             {
+                visibilitySnapshot = CommonSwOperations.CaptureComponentVisibility(ActiveSWModel);
+                mExportHiddenComponentNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (ComponentVisibilityRecord record in visibilitySnapshot)
+                {
+                    if (record.Component != null &&
+                        record.Visible == (int)swComponentVisibilityState_e.swComponentHidden)
+                    {
+                        mExportHiddenComponentNames.Add(record.Component.Name2);
+                    }
+                }
+                logger.Info("Found " + mExportHiddenComponentNames.Count + " hidden components");
+                logger.Info("Hiding all components");
+                CommonSwOperations.HideEveryComponent(ActiveSWModel);
                 logger.Info("Beginning individual files export");
                 ExportFiles(URDFRobot.BaseLink, package, 0, exportSTL, meshFormat);
                 success = true;
@@ -212,8 +223,9 @@ namespace SW2URDF.URDFExport
             }
             finally
             {
-                logger.Info("Showing all components except previously hidden components");
-                CommonSwOperations.ShowAllComponents(ActiveSWModel, hiddenComponents);
+                logger.Info("Restoring component visibility");
+                CommonSwOperations.RestoreComponentVisibility(ActiveSWModel, visibilitySnapshot);
+                mExportHiddenComponentNames = null;
 
                 logger.Info("Resetting STL preferences");
                 ResetUserPreferences();
@@ -351,11 +363,14 @@ namespace SW2URDF.URDFExport
 
             logger.Info(link.Name + ": Reference geometry name " + names["component"]);
 
-            CommonSwOperations.ShowComponents(ActiveSWModel, link.SWComponents);
+            CommonSwOperations.ShowLinkComponentsForExport(
+                ActiveSWModel, link.SWComponents, mExportHiddenComponentNames);
 
             int saveOptions = (int)swSaveAsOptions_e.swSaveAsOptions_Silent |
                 (int)swSaveAsOptions_e.swSaveAsOptions_Copy;
-            SetLinkSpecificSTLPreferences(names["geo"], link.STLQualityFine, ActiveDoc);
+            // 3DXML keeps the assembly frame. LocalizeLink writes the link origin into the URDF.
+            SetMeshQuality(link.STLQualityFine);
+            SetExportOutputCoordinateSystem("");
 
             logger.Info("Saving 3dxml to " + windowsMeshFilename);
 
@@ -416,13 +431,7 @@ namespace SW2URDF.URDFExport
 
             ActiveDoc.Extension.SaveAs(windowsMeshFilename,
                 (int)swSaveAsVersion_e.swSaveAsCurrentVersion, saveOptions, null, ref errors, ref warnings);
-
-            if (errors + warnings != 0)
-            {
-                logger.Warn("Exporting 3dxml for link " + link.Name + " failed with error " + errors +
-                    " or warnings " + warnings);
-            }
-            CommonSwOperations.HideComponents(ActiveSWModel, link.SWComponents);
+            LogSaveAsResult("3dxml", link.Name, errors, warnings);
         }
 
         private bool SaveSTL(Link link, string windowsMeshFilename)
@@ -439,29 +448,56 @@ namespace SW2URDF.URDFExport
 
             logger.Info(link.Name + ": Reference geometry name " + names["component"]);
 
-            CommonSwOperations.ShowComponents(ActiveSWModel, link.SWComponents);
+            CommonSwOperations.ShowLinkComponentsForExport(
+                ActiveSWModel, link.SWComponents, mExportHiddenComponentNames);
 
             int saveOptions = (int)swSaveAsOptions_e.swSaveAsOptions_Silent |
                 (int)swSaveAsOptions_e.swSaveAsOptions_Copy;
-            SetLinkSpecificSTLPreferences(names["geo"], link.STLQualityFine, ActiveDoc);
+            bool nestedCoordinateSystem = !string.IsNullOrEmpty(names["component"]);
+            SetMeshQuality(link.STLQualityFine);
+            // A coordinate system inside a component is not visible to the top-level STL option.
+            // Leave the mesh in the assembly frame and move the vertices after the file is written.
+            SetExportOutputCoordinateSystem(nestedCoordinateSystem ? "" : names["geo"]);
 
             logger.Info("Saving STL to " + windowsMeshFilename);
             ActiveDoc.Extension.SaveAs(windowsMeshFilename,
                 (int)swSaveAsVersion_e.swSaveAsCurrentVersion, saveOptions, null, ref errors, ref warnings);
-            if (errors + warnings != 0)
-            {
-                logger.Warn("Exporting STL for link " + link.Name + " failed with error " + errors + 
-                    " or warnings " + warnings);
-            }
-            CommonSwOperations.HideComponents(ActiveSWModel, link.SWComponents);
+            LogSaveAsResult("STL", link.Name, errors, warnings);
 
-            bool success = CorrectSTLMesh(windowsMeshFilename);
+            Matrix<double> linkFromAssembly = null;
+            if (nestedCoordinateSystem)
+            {
+                linkFromAssembly = LinkFrameFromAssembly(link.Name, coordsysName);
+            }
+
+            bool success = CorrectSTLMesh(windowsMeshFilename, linkFromAssembly);
             if (!success)
             {
                 logger.Warn("There was an issue exporting the STL for " + link.Name + ". It " +
                     "may not be readable by CAD programs that aren't SolidWorks");
             }
             return success;
+        }
+
+        private Matrix<double> LinkFrameFromAssembly(string linkName, string coordsysName)
+        {
+            try
+            {
+                MathTransform coordinateSystem = GetCoordinateSystemTransform(coordsysName);
+                if (coordinateSystem == null)
+                {
+                    logger.Warn("Nested coordinate system " + coordsysName +
+                        " has no transform. The STL for " + linkName + " stays in the assembly frame.");
+                    return null;
+                }
+                return MathOps.GetTransformation(coordinateSystem).Inverse();
+            }
+            catch (Exception e)
+            {
+                logger.Warn("Could not invert coordinate system " + coordsysName +
+                    " for " + linkName + ". The STL stays in the assembly frame.", e);
+                return null;
+            }
         }
 
         public void ExportLink(bool zIsUp)
@@ -489,7 +525,9 @@ namespace SW2URDF.URDFExport
             //Customizing STL preferences to how I want them
             SaveUserPreferences();
             SetSTLExportPreferences();
-            SetLinkSpecificSTLPreferences("", URDFRobot.BaseLink.STLQualityFine, ActiveSWModel);
+            // LocalizeLink already moved the URDF origin onto Origin_global, so the mesh stays in part coordinates.
+            SetMeshQuality(URDFRobot.BaseLink.STLQualityFine);
+            SetExportOutputCoordinateSystem("");
             int errors = 0;
             int warnings = 0;
 
@@ -497,6 +535,7 @@ namespace SW2URDF.URDFExport
 
             ActiveSWModel.Extension.SaveAs(windowsMeshFileName, (int)swSaveAsVersion_e.swSaveAsCurrentVersion,
                 (int)swSaveAsOptions_e.swSaveAsOptions_Silent, null, ref errors, ref warnings);
+            LogSaveAsResult("STL", URDFRobot.BaseLink.Name, errors, warnings);
             URDFRobot.BaseLink.Visual.Geometry.Mesh.Filename = meshFileName;
             URDFRobot.BaseLink.Collision.Geometry.Mesh.Filename = meshFileName;
 
@@ -517,25 +556,30 @@ namespace SW2URDF.URDFExport
             ResetUserPreferences();
         }
 
-        //Writes an empty header to the STL to get rid of the BS that SolidWorks adds to a binary STL file
-        public static bool CorrectSTLMesh(string filename)
+        // Clears the SolidWorks text in a binary STL header once the triangle records are complete.
+        // linkFromAssembly, when set, maps assembly-frame vertices into the link frame first.
+        public static bool CorrectSTLMesh(string filename, Matrix<double> linkFromAssembly = null)
         {
             logger.Info("Removing SW header in STL file");
-            try
+            string failure;
+            if (!StlMeshFile.TryFinalize(filename, linkFromAssembly, out failure))
             {
-                using (FileStream fileStream = new FileStream(filename, FileMode.Open, FileAccess.Write, FileShare.None))
-                {
-                    byte[] emptyHeader = new byte[80];
-                    fileStream.Write(emptyHeader, 0, emptyHeader.Length);
-                }
-            }
-            catch (Exception e)
-            {
-                logger.Warn("Correcting the STL " + filename + " failed. This STL may not be " +
-                    "readable by ROS or other CAD programs", e);
+                logger.Warn("Correcting the STL " + filename + " failed. " + failure +
+                    " This STL may not be readable by ROS or other CAD programs");
                 return false;
             }
             return true;
+        }
+
+        private static void LogSaveAsResult(string kind, string linkName, int errors, int warnings)
+        {
+            if (errors == 0 && warnings == 0)
+            {
+                return;
+            }
+            logger.Warn("Exporting " + kind + " for link " + linkName +
+                " failed with error " + ((swFileSaveError_e)errors) + " (" + errors +
+                ") or warnings " + ((swFileSaveWarning_e)warnings) + " (" + warnings + ")");
         }
 
         #endregion Export Methods
@@ -574,6 +618,8 @@ namespace SW2URDF.URDFExport
             mSTLPreview = iSwApp.GetUserPreferenceToggle((int)swUserPreferenceToggle_e.swSTLPreview);
             mHideTransitionSpeed = iSwApp.GetUserPreferenceDoubleValue((int)swUserPreferenceDoubleValue_e.swViewTransitionHideShowComponent);
             mSaveComponentsIntoOneFile = iSwApp.GetUserPreferenceToggle((int)swUserPreferenceToggle_e.swSTLComponentsIntoOneFile);
+            mExportOutputCoordinateSystem = iSwApp.GetUserPreferenceStringValue(
+                (int)swUserPreferenceStringValue_e.swExportOutputCoordinateSystem);
         }
 
         //This is how the STL export preferences need to be to properly export
@@ -602,20 +648,26 @@ namespace SW2URDF.URDFExport
             iSwApp.SetUserPreferenceToggle((int)swUserPreferenceToggle_e.swSTLPreview, mSTLPreview);
             iSwApp.SetUserPreferenceDoubleValue((int)swUserPreferenceDoubleValue_e.swViewTransitionHideShowComponent, mHideTransitionSpeed);
             iSwApp.SetUserPreferenceToggle((int)swUserPreferenceToggle_e.swSTLComponentsIntoOneFile, mSaveComponentsIntoOneFile);
+            SetExportOutputCoordinateSystem(mExportOutputCoordinateSystem);
         }
 
-        //If the user selected something specific for a particular link, that is handled here.
-        private void SetLinkSpecificSTLPreferences(string CoordinateSystemName, bool qualityFine, ModelDoc2 doc)
+        private void SetMeshQuality(bool qualityFine)
         {
-            doc.Extension.SetUserPreferenceString((int)swUserPreferenceStringValue_e.swFileSaveAsCoordinateSystem,
-                (int)swUserPreferenceOption_e.swDetailingNoOptionSpecified, CoordinateSystemName);
-            if (qualityFine)
+            int quality = qualityFine
+                ? (int)swSTLQuality_e.swSTLQuality_Fine
+                : (int)swSTLQuality_e.swSTLQuality_Coarse;
+            iSwApp.SetUserPreferenceIntegerValue((int)swUserPreferenceIntegerValue_e.swSTLQuality, quality);
+        }
+
+        // swFileSaveAsCoordinateSystem is ignored. STL export reads swExportOutputCoordinateSystem.
+        private void SetExportOutputCoordinateSystem(string coordinateSystemName)
+        {
+            string name = coordinateSystemName ?? "";
+            bool assigned = iSwApp.SetUserPreferenceStringValue(
+                (int)swUserPreferenceStringValue_e.swExportOutputCoordinateSystem, name);
+            if (!assigned)
             {
-                iSwApp.SetUserPreferenceIntegerValue((int)swUserPreferenceIntegerValue_e.swSTLQuality, (int)swSTLQuality_e.swSTLQuality_Fine);
-            }
-            else
-            {
-                iSwApp.SetUserPreferenceIntegerValue((int)swUserPreferenceIntegerValue_e.swSTLQuality, (int)swSTLQuality_e.swSTLQuality_Coarse);
+                logger.Warn("Setting the STL output coordinate system to \"" + name + "\" was rejected");
             }
         }
 

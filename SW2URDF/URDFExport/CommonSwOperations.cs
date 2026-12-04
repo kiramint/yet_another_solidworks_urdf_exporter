@@ -25,12 +25,20 @@ using SolidWorks.Interop.sldworks;
 using SolidWorks.Interop.swconst;
 using SW2URDF.URDF;
 using SW2URDF.Utilities;
+using System;
 using System.Collections.Generic;
 using System.Text;
 using System.Windows.Forms;
 
 namespace SW2URDF.URDFExport
 {
+    // Visibility of one component instance, captured so an export can restore it.
+    public sealed class ComponentVisibilityRecord
+    {
+        public Component2 Component { get; set; }
+        public int Visible { get; set; }
+    }
+
     public static class CommonSwOperations
     {
         private static readonly ILog logger = Logger.GetLogger();
@@ -133,6 +141,160 @@ namespace SW2URDF.URDFExport
         {
             SelectComponents(model, components, true);
             model.HideComponent2();
+        }
+
+        // Reads every component in the active configuration, including nested instances.
+        public static List<ComponentVisibilityRecord> CaptureComponentVisibility(ModelDoc2 model)
+        {
+            List<ComponentVisibilityRecord> records = new List<ComponentVisibilityRecord>();
+            foreach (Component2 component in EnumerateAssemblyComponents(model))
+            {
+                records.Add(new ComponentVisibilityRecord
+                {
+                    Component = component,
+                    Visible = component.Visible
+                });
+            }
+            return records;
+        }
+
+        // Hides every component instance. SelectAll plus HideComponent2 does not reach parts
+        // nested more than one level down, which makes SaveAs write an empty mesh or the whole assembly.
+        public static void HideEveryComponent(ModelDoc2 model)
+        {
+            foreach (Component2 component in EnumerateAssemblyComponents(model))
+            {
+                TrySetVisible(component, (int)swComponentVisibilityState_e.swComponentHidden);
+            }
+        }
+
+        public static void RestoreComponentVisibility(ModelDoc2 model, IList<ComponentVisibilityRecord> snapshot)
+        {
+            if (snapshot == null)
+            {
+                return;
+            }
+            foreach (ComponentVisibilityRecord record in snapshot)
+            {
+                TrySetVisible(record.Component, record.Visible);
+            }
+            model.GraphicsRedraw2();
+        }
+
+        // Shows the selected components, their descendants, and the ancestor chain.
+        // Descendants that the user had already hidden stay hidden unless they were selected directly.
+        public static void ShowLinkComponentsForExport(
+            ModelDoc2 model, IList<Component2> selected, ISet<string> originallyHidden)
+        {
+            HideEveryComponent(model);
+            Dictionary<string, Component2> toShow =
+                new Dictionary<string, Component2>(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> explicitNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (selected != null)
+            {
+                foreach (Component2 component in selected)
+                {
+                    if (component != null)
+                    {
+                        explicitNames.Add(component.Name2);
+                    }
+                }
+                foreach (Component2 component in selected)
+                {
+                    if (component == null)
+                    {
+                        continue;
+                    }
+                    IncludeForExport(toShow, component, explicitNames, originallyHidden, true);
+                    foreach (Component2 descendant in EnumerateDescendants(component))
+                    {
+                        IncludeForExport(toShow, descendant, explicitNames, originallyHidden, false);
+                    }
+                    HashSet<string> visitedParents = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    Component2 parent = component.GetParent();
+                    while (parent != null && visitedParents.Add(parent.Name2))
+                    {
+                        IncludeForExport(toShow, parent, explicitNames, originallyHidden, true);
+                        parent = parent.GetParent();
+                    }
+                }
+            }
+            foreach (Component2 component in toShow.Values)
+            {
+                TrySetVisible(component, (int)swComponentVisibilityState_e.swComponentVisible);
+            }
+            model.GraphicsRedraw2();
+        }
+
+        private static void IncludeForExport(
+            Dictionary<string, Component2> toShow,
+            Component2 component,
+            ISet<string> explicitNames,
+            ISet<string> originallyHidden,
+            bool force)
+        {
+            if (component == null || string.IsNullOrEmpty(component.Name2))
+            {
+                return;
+            }
+            bool hiddenBeforeExport = originallyHidden != null && originallyHidden.Contains(component.Name2);
+            bool selectedDirectly = explicitNames != null && explicitNames.Contains(component.Name2);
+            if (!force && hiddenBeforeExport && !selectedDirectly)
+            {
+                return;
+            }
+            toShow[component.Name2] = component;
+        }
+
+        private static IEnumerable<Component2> EnumerateDescendants(Component2 component)
+        {
+            object[] children = component.GetChildren();
+            if (children == null)
+            {
+                yield break;
+            }
+            foreach (Component2 child in children)
+            {
+                yield return child;
+                foreach (Component2 grandchild in EnumerateDescendants(child))
+                {
+                    yield return grandchild;
+                }
+            }
+        }
+
+        private static IEnumerable<Component2> EnumerateAssemblyComponents(ModelDoc2 model)
+        {
+            AssemblyDoc assembly = model as AssemblyDoc;
+            if (assembly == null)
+            {
+                yield break;
+            }
+            object[] components = assembly.GetComponents(false);
+            if (components == null)
+            {
+                yield break;
+            }
+            foreach (Component2 component in components)
+            {
+                yield return component;
+            }
+        }
+
+        private static void TrySetVisible(Component2 component, int state)
+        {
+            if (component == null)
+            {
+                return;
+            }
+            try
+            {
+                component.Visible = state;
+            }
+            catch (Exception e)
+            {
+                logger.Warn("Could not set visibility of " + component.Name2 + " to " + state, e);
+            }
         }
 
         public static int GetCount(Link Link)

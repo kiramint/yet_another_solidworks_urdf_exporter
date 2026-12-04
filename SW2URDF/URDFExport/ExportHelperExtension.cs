@@ -86,7 +86,7 @@ namespace SW2URDF.URDFExport
 
             // returned as double with values [Lxx, Lxy, Lxz, Lyx, Lyy, Lyz, Lzx, Lzy, Lzz]
             double[] moment = swMass.GetMomentOfInertia(
-                (int)swMassPropertyMoment_e.swMassPropertyMomentAboutCenterOfMass);
+                (int)swMomentsOfInertiaReferenceFrame_e.swMomentsOfInertiaReferenceFrame_CenterOfMass);
             Link.Inertial.Inertia.SetMomentMatrix(moment);
 
             double[] centerOfMass = swMass.CenterOfMass;
@@ -248,11 +248,14 @@ namespace SW2URDF.URDFExport
         private double[] GetComponentsMomentOfInertia(List<Body2> bodies, MathTransform coordinateSystemTransform)
         {
             MassProperty swMass = ActiveSWModel.Extension.CreateMassProperty();
-            swMass.SetCoordinateSystem(coordinateSystemTransform);
             bool bRet = swMass.AddBodies(bodies.ToArray());
             if (!bRet)
             {
                 throw new Exception("Failed to add bodies to swMass");
+            }
+            if (coordinateSystemTransform != null)
+            {
+                swMass.SetCoordinateSystem(coordinateSystemTransform);
             }
 
             return (double[])swMass.GetMomentOfInertia(
@@ -286,11 +289,14 @@ namespace SW2URDF.URDFExport
         private double[] GetCompomentsCenterOfMass(List<Body2> bodies, MathTransform coordinateSystemTransform)
         {
             MassProperty swMass = ActiveSWModel.Extension.CreateMassProperty();
-            swMass.SetCoordinateSystem(coordinateSystemTransform);
             bool bRet = swMass.AddBodies(bodies.ToArray());
             if (!bRet)
             {
                 throw new Exception("Failed to add bodies to swMass");
+            }
+            if (coordinateSystemTransform != null)
+            {
+                swMass.SetCoordinateSystem(coordinateSystemTransform);
             }
             return swMass.CenterOfMass;
         }
