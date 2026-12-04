@@ -2,13 +2,13 @@
 ; SEE THE DOCUMENTATION FOR DETAILS ON CREATING INNO SETUP SCRIPT FILES!
 
 #define MyAppName "SolidWorks To URDF"
-#define MyAppVersion "2018 v1.6"
-#define MyAppPublisher "Stephen Brawner"
+#define MyAppVersion "2026 v2.0"
+#define MyAppPublisher "Kira Mint"
 #define MyAppURL "http://wiki.ros.org/sw_urdf_exporter"
 
 #define MainBinaryName  "SW2URDF.dll"
 #define SetupBaseName   "sw2urdfSetup_"
-#define DllLocation     AddBackslash(SourcePath + "..\SW2URDF\bin\x64\Debug") + MainBinaryName
+#define DllLocation     AddBackslash(SourcePath + "..\SW2URDF\bin\x64\Release") + MainBinaryName
 #define BuildVersion    GetFileVersion(DllLocation)
 #define CommitVersion   GetFileProductVersion(DllLocation)
 #define AVF1            Copy(BuildVersion, 1, Pos(".", BuildVersion) - 1) + "_" + Copy(BuildVersion, Pos(".", BuildVersion) + 1)
@@ -46,8 +46,8 @@ ArchitecturesInstallIn64BitMode=x64
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
-Source: x64\Debug\*;  DestDir: {app}; Flags: ignoreversion; Check: IsWin64;
-;Source: x86\Debug\*;  DestDir: {app}; Flags: regserver ignoreversion; Check: not IsWin64
+Source: x64\Release\*;  DestDir: {app}; Flags: ignoreversion; Check: IsWin64;
+;Source: x86\Release\*;  DestDir: {app}; Flags: regserver ignoreversion; Check: not IsWin64
 
 ; NOTE: Don't use "Flags: ignoreversion" on any shared system files
 
